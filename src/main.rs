@@ -13,7 +13,7 @@ use boring2::symm::{Cipher, decrypt_aead, encrypt_aead};
 use boring2::x509::store::X509StoreBuilder;
 use boring2::x509::{X509, X509NameBuilder};
 use foreign_types::ForeignType;
-use hickory_proto::op::{Message, Query};
+use hickory_proto::op::{Message, Query, UpdateMessage};
 use hickory_proto::rr::{Name, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use serde::Deserialize;
@@ -88,7 +88,7 @@ fn generate_ed25519_pkey() -> PKey<Private> {
     }
 }
 
-fn verify_boring2_crypto_and_cert() {
+async fn verify_boring2_crypto_and_cert() {
     // 1. CSPRNG + Ed25519 keypair + sign/verify
     let mut random_buf = [0u8; 32];
     rand_bytes(&mut random_buf).expect("rand_bytes");
@@ -126,7 +126,7 @@ fn verify_boring2_crypto_and_cert() {
     let der = cert.to_der().expect("cert to_der");
     assert!(!der.is_empty());
 
-    // 3. AEAD: AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305
+    // 3. AEAD: AES-128-GCM, AES-256-GCM (boring2::symm) + ChaCha20-Poly1305 (boring_sys2::EVP_AEAD)
     let key16 = [0x11u8; 16];
     let key32 = [0x22u8; 32];
     let nonce = [0x33u8; 12];
@@ -134,12 +134,56 @@ fn verify_boring2_crypto_and_cert() {
     for (cipher, key) in [
         (Cipher::aes_128_gcm(), &key16[..]),
         (Cipher::aes_256_gcm(), &key32[..]),
-        (Cipher::chacha20_poly1305(), &key32[..]),
     ] {
         let mut tag = [0u8; 16];
         let ct = encrypt_aead(cipher, key, Some(&nonce), aad, msg, &mut tag).expect("encrypt_aead");
         let pt = decrypt_aead(cipher, key, Some(&nonce), aad, &ct, &tag).expect("decrypt_aead");
         assert_eq!(pt, msg);
+    }
+    unsafe {
+        let ctx = boring_sys2::EVP_AEAD_CTX_new(
+            boring_sys2::EVP_aead_chacha20_poly1305(),
+            key32.as_ptr(),
+            key32.len(),
+            16,
+        );
+        assert!(!ctx.is_null());
+        let mut sealed = vec![0u8; msg.len() + 16];
+        let mut sealed_len = 0usize;
+        assert_eq!(
+            boring_sys2::EVP_AEAD_CTX_seal(
+                ctx,
+                sealed.as_mut_ptr(),
+                &mut sealed_len,
+                sealed.len(),
+                nonce.as_ptr(),
+                nonce.len(),
+                msg.as_ptr(),
+                msg.len(),
+                aad.as_ptr(),
+                aad.len(),
+            ),
+            1
+        );
+        let mut opened = vec![0u8; msg.len()];
+        let mut opened_len = 0usize;
+        assert_eq!(
+            boring_sys2::EVP_AEAD_CTX_open(
+                ctx,
+                opened.as_mut_ptr(),
+                &mut opened_len,
+                opened.len(),
+                nonce.as_ptr(),
+                nonce.len(),
+                sealed.as_ptr(),
+                sealed_len,
+                aad.as_ptr(),
+                aad.len(),
+            ),
+            1
+        );
+        assert_eq!(&opened[..opened_len], msg);
+        boring_sys2::EVP_AEAD_CTX_free(ctx);
     }
 
     // 4. Digests (SHA1, SHA256, SHA384) & HMAC (SHA1, SHA256, SHA384)
@@ -206,9 +250,11 @@ fn verify_boring2_crypto_and_cert() {
     let mut ssl_builder = SslConnector::builder(SslMethod::tls()).expect("SslConnector");
     ssl_builder.set_cert_store(store);
     let connector = ssl_builder.build();
-    let _cfg = black_box(
-        tokio_boring2::ConnectConfiguration::from(connector.configure().expect("configure")),
-    );
+    let cfg = connector.configure().expect("configure");
+    if black_box(false) {
+        let s = tokio::net::TcpStream::connect("127.0.0.1:0").await.unwrap();
+        let _ = black_box(tokio_boring2::connect(cfg, "verify.invalid", s).await);
+    }
     log::info!(
         "boring2 ok: loaded {} root certs (webpki-roots anchors={})",
         loaded,
@@ -288,7 +334,7 @@ fn verify_smoltcp() {
 fn verify_hickory_and_misc() {
     // hickory-proto DNS encode/decode
     let mut msg = Message::query();
-    msg.set_id(0x1234);
+    msg.metadata.id = 0x1234;
     msg.add_query(Query::query(
         Name::from_ascii("example.com.").expect("dns name"),
         RecordType::HTTPS,
@@ -317,7 +363,7 @@ fn verify_hickory_and_misc() {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    verify_boring2_crypto_and_cert();
+    verify_boring2_crypto_and_cert().await;
     #[cfg(feature = "http-client")]
     verify_wreq();
     #[cfg(feature = "quic")]

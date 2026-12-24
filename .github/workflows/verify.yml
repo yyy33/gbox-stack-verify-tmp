@@ -40,7 +40,7 @@ jobs:
           BANNED=(rustls quinn h3-quinn reqwest ring tcp_ip dns-parser rcgen aes serde_yaml getifaddrs)
           FAIL=0
           for crate in "${BANNED[@]}"; do
-            COUNT="$(echo "$TREE_OUT" | grep -E "^[^a-zA-Z0-9_-]*${crate} v" | wc -l)"
+            COUNT="$({ echo "$TREE_OUT" | grep -E "^[^a-zA-Z0-9_-]*${crate} v" || true; } | wc -l)"
             echo "  ${crate}: ${COUNT}"
             if [ "$COUNT" -ne 0 ]; then
               FAIL=1
@@ -155,7 +155,7 @@ jobs:
           export AR_mipsel_unknown_linux_musl="mipsel-linux-muslsf-ar"
           export BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl="--target=mipsel-unknown-linux-musl --sysroot=/opt/musl_gcc/mipsel-linux-muslsf-cross/mipsel-linux-muslsf -I/opt/musl_gcc/mipsel-linux-muslsf-cross/mipsel-linux-muslsf/include"
           export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="mipsel-linux-muslsf-gcc"
-          export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C strip=symbols -C link-arg=-static -C relocation-model=static -C link-arg=-no-pie -C force-unwind-tables=no --cfg compiler_builtins_no_debug -L /opt/musl_gcc/mipsel-linux-muslsf-cross/mipsel-linux-muslsf/lib -L /opt/musl_gcc/mipsel-linux-muslsf-cross/lib/gcc/mipsel-linux-muslsf/11.2.1"
+          export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C strip=symbols -C link-arg=-static -C relocation-model=static -C link-arg=-no-pie -C force-unwind-tables=no --cfg compiler_builtins_no_debug --cfg libc_unstable_musl_v1_2 -L /opt/musl_gcc/mipsel-linux-muslsf-cross/mipsel-linux-muslsf/lib -L /opt/musl_gcc/mipsel-linux-muslsf-cross/lib/gcc/mipsel-linux-muslsf/11.2.1"
 
           echo "=== Building MIPS full (tiny profile) ==="
           CARGO_PROFILE_TINY_PANIC=immediate-abort cargo +nightly build \
