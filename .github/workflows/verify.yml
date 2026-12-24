@@ -1,0 +1,182 @@
+name: Stack Verification Matrix
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: Verify x86_64-unknown-linux-gnu & Dependency Tree
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Audit BoringSSL, hickory-proto, and banned crates (#3, #7, #9)
+        run: |
+          set -euo pipefail
+          echo "=== boring-sys2 reverse tree ==="
+          cargo tree -i boring-sys2 --edges normal
+          echo "=== All boring/btls/openssl crates in tree ==="
+          cargo tree --edges normal | grep -E 'boring|btls|libcrypto|libssl' || true
+          echo "=== hickory-proto dependency tree (#7) ==="
+          cargo tree -p hickory-proto --edges normal
+          echo "=== Banned crates check (#9) ==="
+          TREE_OUT="$(cargo tree --edges normal)"
+          BANNED=(rustls quinn h3-quinn reqwest ring tcp_ip dns-parser rcgen aes serde_yaml getifaddrs)
+          FAIL=0
+          for crate in "${BANNED[@]}"; do
+            COUNT="$(echo "$TREE_OUT" | grep -E "^[^a-zA-Z0-9_-]*${crate} v" | wc -l)"
+            echo "  ${crate}: ${COUNT}"
+            if [ "$COUNT" -ne 0 ]; then
+              FAIL=1
+            fi
+          done
+          if [ "$FAIL" -ne 0 ]; then
+            echo "ERROR: One or more banned crates found in normal dependency tree!"
+            exit 1
+          fi
+          echo "All 11 banned crates count == 0."
+
+      - name: Build and run full release
+        run: |
+          cargo build --release
+          ./target/release/gbox-stack-verify-tmp
+          ls -lh target/release/gbox-stack-verify-tmp
+          stat -c "X86_64_FULL_SIZE_BYTES=%s" target/release/gbox-stack-verify-tmp
+          ldd target/release/gbox-stack-verify-tmp || true
+
+      - name: Build lite release (no quic / http-client)
+        run: |
+          cargo build --release --no-default-features --features lite
+          ls -lh target/release/gbox-stack-verify-tmp
+          stat -c "X86_64_LITE_SIZE_BYTES=%s" target/release/gbox-stack-verify-tmp
+
+  android-aarch64:
+    name: Verify aarch64-linux-android (#1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libclang-dev
+
+      - name: Install Rust stable with aarch64-linux-android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android SDK & NDK r27d
+        uses: android-actions/setup-android@v4
+
+      - name: Install NDK 27.3.13750724
+        run: sdkmanager "ndk;27.3.13750724"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-aarch64
+
+      - name: Build aarch64-linux-android release
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.3.13750724"
+          toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$toolchain:$PATH"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android31-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android31-clang"
+          export CXX_aarch64_linux_android="$toolchain/aarch64-linux-android31-clang++"
+          export AR_aarch64_linux_android="$toolchain/llvm-ar"
+          cargo build --release --target aarch64-linux-android
+          "$toolchain/llvm-strip" target/aarch64-linux-android/release/gbox-stack-verify-tmp
+          ls -lh target/aarch64-linux-android/release/gbox-stack-verify-tmp
+          stat -c "ANDROID_FULL_SIZE_BYTES=%s" target/aarch64-linux-android/release/gbox-stack-verify-tmp
+
+  k2p-mipsel:
+    name: Verify mipsel-unknown-linux-musl (#1, #2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & mipsel cross dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libclang-dev musl-tools
+          sudo mkdir -p /opt/musl_gcc
+          curl -fSL https://github.com/rustp2p/musl-cross/releases/download/0.0.1/mipsel-linux-muslsf-cross.tgz -o /tmp/mipsel-cross.tgz
+          sudo tar -xzf /tmp/mipsel-cross.tgz -C /opt/musl_gcc
+          rm -f /tmp/mipsel-cross.tgz
+          sudo ln -sf /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/*gcc /usr/bin/
+          sudo ln -sf /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/*g++ /usr/bin/
+          sudo ln -sf /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/*ar /usr/bin/
+          sudo ln -sf /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/*ranlib /usr/bin/
+          sudo cp /opt/musl_gcc/mipsel-linux-muslsf-cross/lib/gcc/mipsel-linux-muslsf/11.2.1/libgcc_eh.a \
+            /opt/musl_gcc/mipsel-linux-muslsf-cross/lib/gcc/mipsel-linux-muslsf/11.2.1/libunwind.a
+
+      - name: Install Rust nightly with rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: k2p-mipsel
+
+      - name: Build mipsel full & lite tiny binaries
+        run: |
+          set -euo pipefail
+          RUST_LIB_SRC="$(rustc +nightly --print sysroot)/lib/rustlib/src/rust"
+          if [ -f "$RUST_LIB_SRC/library/Cargo.lock" ] && [ ! -f "$RUST_LIB_SRC/Cargo.lock" ]; then
+            cp "$RUST_LIB_SRC/library/Cargo.lock" "$RUST_LIB_SRC/Cargo.lock"
+          fi
+          export PATH="/opt/musl_gcc/mipsel-linux-muslsf-cross/bin:$PATH"
+          export CMAKE_TOOLCHAIN_FILE_mipsel_unknown_linux_musl="$GITHUB_WORKSPACE/cmake/mipsel-linux.cmake"
+          export CC_mipsel_unknown_linux_musl="mipsel-linux-muslsf-gcc"
+          export CXX_mipsel_unknown_linux_musl="mipsel-linux-muslsf-g++"
+          export AR_mipsel_unknown_linux_musl="mipsel-linux-muslsf-ar"
+          export BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl="--target=mipsel-unknown-linux-musl --sysroot=/opt/musl_gcc/mipsel-linux-muslsf-cross/mipsel-linux-muslsf -I/opt/musl_gcc/mipsel-linux-muslsf-cross/mipsel-linux-muslsf/include"
+          export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="mipsel-linux-muslsf-gcc"
+          export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C strip=symbols -C link-arg=-static -C relocation-model=static -C link-arg=-no-pie -C force-unwind-tables=no --cfg compiler_builtins_no_debug -L /opt/musl_gcc/mipsel-linux-muslsf-cross/mipsel-linux-muslsf/lib -L /opt/musl_gcc/mipsel-linux-muslsf-cross/lib/gcc/mipsel-linux-muslsf/11.2.1"
+
+          echo "=== Building MIPS full (tiny profile) ==="
+          CARGO_PROFILE_TINY_PANIC=immediate-abort cargo +nightly build \
+            --profile tiny \
+            -Z build-std=std,panic_abort \
+            -Z panic-immediate-abort \
+            -Z build-std-features=optimize_for_size \
+            --target mipsel-unknown-linux-musl
+          /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-strip target/mipsel-unknown-linux-musl/tiny/gbox-stack-verify-tmp || true
+          ls -lh target/mipsel-unknown-linux-musl/tiny/gbox-stack-verify-tmp
+          stat -c "MIPS_FULL_SIZE_BYTES=%s" target/mipsel-unknown-linux-musl/tiny/gbox-stack-verify-tmp
+
+          echo "=== Building MIPS lite (tiny profile, no quic / http-client) ==="
+          CARGO_PROFILE_TINY_PANIC=immediate-abort cargo +nightly build \
+            --profile tiny \
+            -Z build-std=std,panic_abort \
+            -Z panic-immediate-abort \
+            -Z build-std-features=optimize_for_size \
+            --target mipsel-unknown-linux-musl \
+            --no-default-features \
+            --features lite
+          /opt/musl_gcc/mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-strip target/mipsel-unknown-linux-musl/tiny/gbox-stack-verify-tmp || true
+          ls -lh target/mipsel-unknown-linux-musl/tiny/gbox-stack-verify-tmp
+          stat -c "MIPS_LITE_SIZE_BYTES=%s" target/mipsel-unknown-linux-musl/tiny/gbox-stack-verify-tmp
